@@ -9,26 +9,51 @@ app.use(express.json({ limit: "15mb" }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024 } // Giới hạn 12MB
+  limits: { fileSize: 12 * 1024 * 1024 }
 });
 
-const LOCKET_HEADERS = {
-  "User-Agent": "Locket/1.55.0 (com.locket.Locket; build:1; iOS 17.5.1) Alamofire/5.8.1",
-  "X-Ios-Bundle-Identifier": "com.locket.Locket"
-};
+let cachedAppCheckToken = "";
+let lastTokenUpdatedAt = null;
 
-// Kiểm tra server hoạt động
+function getLocketHeaders() {
+  const headers = {
+    "User-Agent": "Locket/1.55.0 (com.locket.Locket; build:1; iOS 17.5.1) Alamofire/5.8.1",
+    "X-Ios-Bundle-Identifier": "com.locket.Locket"
+  };
+  if (cachedAppCheckToken) {
+    headers["X-Firebase-AppCheck"] = cachedAppCheckToken;
+  }
+  return headers;
+}
+
 app.get("/", (req, res) => {
-  res.json({ status: "ok", message: "Locket Backend API đang hoạt động!" });
+  res.json({
+    status: "ok",
+    has_appcheck_token: Boolean(cachedAppCheckToken),
+    updated_at: lastTokenUpdatedAt,
+    message: cachedAppCheckToken
+      ? "Đã sẵn sàng đăng ảnh/video lên Locket!"
+      : "Chưa có AppCheck Token. Hãy bật Shadowrocket và mở app Locket trên iPhone!"
+  });
 });
 
-// Hàm upload buffer lên Firebase Storage
+app.post("/api/update-appcheck", (req, res) => {
+  const { token } = req.body;
+  if (token && typeof token === "string" && token.startsWith("eyJ")) {
+    cachedAppCheckToken = token.trim();
+    lastTokenUpdatedAt = new Date().toISOString();
+    return res.json({ success: true, updated_at: lastTokenUpdatedAt });
+  }
+  return res.status(400).json({ error: "Token không hợp lệ" });
+});
+
 async function uploadToFirebaseStorage(bucket, token, path, buffer, contentType) {
+  const headers = getLocketHeaders();
   const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodeURIComponent(path)}`;
   const initRes = await fetch(initUrl, {
     method: "POST",
     headers: {
-      ...LOCKET_HEADERS,
+      ...headers,
       "Authorization": `Firebase ${token}`,
       "Content-Type": "application/json",
       "X-Goog-Upload-Protocol": "resumable",
@@ -45,12 +70,12 @@ async function uploadToFirebaseStorage(bucket, token, path, buffer, contentType)
   }
 
   const uploadUrl = initRes.headers.get("x-goog-upload-url");
-  if (!uploadUrl) throw new Error("Không nhận được X-Goog-Upload-URL từ máy chủ");
+  if (!uploadUrl) throw new Error("Không nhận được X-Goog-Upload-URL");
 
   const putRes = await fetch(uploadUrl, {
     method: "PUT",
     headers: {
-      ...LOCKET_HEADERS,
+      ...headers,
       "X-Goog-Upload-Command": "upload, finalize",
       "X-Goog-Upload-Offset": "0",
       "Content-Type": contentType
@@ -66,7 +91,6 @@ async function uploadToFirebaseStorage(bucket, token, path, buffer, contentType)
   return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(path)}?alt=media&token=${putData.downloadTokens}`;
 }
 
-// API chính nhận ảnh/video từ Web Studio và đăng lên Locket
 app.post("/api/post-locket", upload.fields([
   { name: "thumbnail", maxCount: 1 },
   { name: "video", maxCount: 1 }
@@ -80,10 +104,15 @@ app.post("/api/post-locket", upload.fields([
       return res.status(400).json({ error: "Thiếu dữ liệu xác thực hoặc ảnh bìa!" });
     }
 
+    if (!cachedAppCheckToken) {
+      return res.status(403).json({
+        error: "Server chưa có AppCheck Token! Hãy bật Shadowrocket và mở app Locket trên iPhone 1 lần."
+      });
+    }
+
     const ts = Date.now();
     let videoUrl = null;
 
-    // 1. Nếu có video -> Tải lên bucket locket-video
     if (videoFile) {
       const videoPath = `users/${localId}/moments/videos/${ts}_locket.mp4`;
       videoUrl = await uploadToFirebaseStorage(
@@ -95,7 +124,6 @@ app.post("/api/post-locket", upload.fields([
       );
     }
 
-    // 2. Tải ảnh thumbnail lên bucket locket-img
     const ext = thumbFile.mimetype === "image/webp" ? "webp" : "jpg";
     const thumbPath = `users/${localId}/moments/thumbnails/${ts}_locket.${ext}`;
     const thumbUrl = await uploadToFirebaseStorage(
@@ -106,7 +134,6 @@ app.post("/api/post-locket", upload.fields([
       thumbFile.mimetype || "image/jpeg"
     );
 
-    // 3. Gọi API postMomentV2 để đăng lên bảng tin
     const payload = {
       data: {
         thumbnail_url: thumbUrl,
@@ -119,7 +146,7 @@ app.post("/api/post-locket", upload.fields([
     const postRes = await fetch("https://api.locketcamera.com/postMomentV2", {
       method: "POST",
       headers: {
-        ...LOCKET_HEADERS,
+        ...getLocketHeaders(),
         "Authorization": `Bearer ${idToken}`,
         "Content-Type": "application/json"
       },

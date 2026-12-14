@@ -13,17 +13,32 @@ const upload = multer({
 });
 
 let cachedAppCheckToken = "";
+let cachedUserAgent = "Locket/1.80.0 (com.locket.Locket; build:1; iOS 18.0) Alamofire/5.8.1";
+let cachedClientVersion = "iOS/FirebaseSDK/10.29.0/FirebaseCore-iOS";
 let lastTokenUpdatedAt = null;
 
 function getLocketHeaders() {
   const headers = {
-    "User-Agent": "Locket/1.55.0 (com.locket.Locket; build:1; iOS 17.5.1) Alamofire/5.8.1",
-    "X-Ios-Bundle-Identifier": "com.locket.Locket"
+    "User-Agent": cachedUserAgent,
+    "X-Ios-Bundle-Identifier": "com.locket.Locket",
+    "X-Client-Version": cachedClientVersion
   };
   if (cachedAppCheckToken) {
     headers["X-Firebase-AppCheck"] = cachedAppCheckToken;
   }
   return headers;
+}
+
+function extractUidFromToken(idToken, fallbackId) {
+  try {
+    const parts = idToken.split(".");
+    if (parts.length < 2) return fallbackId;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(Buffer.from(base64, "base64").toString("utf8"));
+    return payload.user_id || payload.sub || fallbackId;
+  } catch (e) {
+    return fallbackId;
+  }
 }
 
 app.get("/", (req, res) => {
@@ -38,9 +53,11 @@ app.get("/", (req, res) => {
 });
 
 app.post("/api/update-appcheck", (req, res) => {
-  const { token } = req.body;
+  const { token, userAgent, clientVersion } = req.body;
   if (token && typeof token === "string" && token.startsWith("eyJ")) {
     cachedAppCheckToken = token.trim();
+    if (userAgent) cachedUserAgent = userAgent;
+    if (clientVersion) cachedClientVersion = clientVersion;
     lastTokenUpdatedAt = new Date().toISOString();
     return res.json({ success: true, updated_at: lastTokenUpdatedAt });
   }
@@ -100,7 +117,7 @@ app.post("/api/post-locket", upload.fields([
     const thumbFile = req.files?.thumbnail?.[0];
     const videoFile = req.files?.video?.[0];
 
-    if (!idToken || !localId || !thumbFile) {
+    if (!idToken || !thumbFile) {
       return res.status(400).json({ error: "Thiếu dữ liệu xác thực hoặc ảnh bìa!" });
     }
 
@@ -110,11 +127,16 @@ app.post("/api/post-locket", upload.fields([
       });
     }
 
+    const verifiedUid = extractUidFromToken(idToken, localId);
+    if (!verifiedUid) {
+      return res.status(400).json({ error: "Không xác định được UID người dùng từ phiên đăng nhập!" });
+    }
+
     const ts = Date.now();
     let videoUrl = null;
 
     if (videoFile) {
-      const videoPath = `users/${localId}/moments/videos/${ts}_locket.mp4`;
+      const videoPath = `users/${verifiedUid}/moments/videos/${ts}_locket.mp4`;
       videoUrl = await uploadToFirebaseStorage(
         "locket-video",
         idToken,
@@ -125,7 +147,7 @@ app.post("/api/post-locket", upload.fields([
     }
 
     const ext = thumbFile.mimetype === "image/webp" ? "webp" : "jpg";
-    const thumbPath = `users/${localId}/moments/thumbnails/${ts}_locket.${ext}`;
+    const thumbPath = `users/${verifiedUid}/moments/thumbnails/${ts}_locket.${ext}`;
     const thumbUrl = await uploadToFirebaseStorage(
       "locket-img",
       idToken,

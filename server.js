@@ -63,13 +63,14 @@ app.get("/", (req, res) => {
   const expired = hasToken ? isJwtExpired(cachedAppCheckToken) : true;
   res.json({
     status: "ok",
+    version: "v2",
     has_appcheck_token: hasToken && !expired,
     updated_at: lastTokenUpdatedAt,
     message: !hasToken
-      ? "Chưa có AppCheck Token. Hãy bật Shadowrocket và mở app Locket trên iPhone!"
+      ? "Chưa có AppCheck Token (v2). Hãy bật Shadowrocket và mở app Locket trên iPhone!"
       : expired
-        ? "AppCheck Token đã hết hạn. Hãy bật Shadowrocket và mở lại app Locket trên iPhone!"
-        : "Đã sẵn sàng đăng ảnh/video lên Locket!"
+        ? "AppCheck Token đã hết hạn (v2). Hãy bật Shadowrocket và mở lại app Locket trên iPhone!"
+        : "Đã sẵn sàng đăng ảnh/video lên Locket (v2)!"
   });
 });
 

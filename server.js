@@ -12,16 +12,33 @@ const upload = multer({
   limits: { fileSize: 12 * 1024 * 1024 }
 });
 
+const LOCKET_GMP_ID = "1:641029076083:ios:cc8eb46290d69b234fa606";
+
 let cachedAppCheckToken = "";
 let cachedUserAgent = "Locket/1.80.0 (com.locket.Locket; build:1; iOS 18.0) Alamofire/5.8.1";
 let cachedClientVersion = "iOS/FirebaseSDK/10.29.0/FirebaseCore-iOS";
 let lastTokenUpdatedAt = null;
 
+function isJwtExpired(jwt) {
+  try {
+    const parts = jwt.split(".");
+    if (parts.length < 2) return true;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(Buffer.from(base64, "base64").toString("utf8"));
+    if (!payload.exp) return false;
+    return Date.now() >= payload.exp * 1000;
+  } catch (e) {
+    return true;
+  }
+}
+
 function getLocketHeaders() {
   const headers = {
     "User-Agent": cachedUserAgent,
     "X-Ios-Bundle-Identifier": "com.locket.Locket",
-    "X-Client-Version": cachedClientVersion
+    "X-Client-Version": cachedClientVersion,
+    "X-Firebase-GMPID": LOCKET_GMP_ID,
+    "X-Firebase-Storage-Version": "ios/10.13.0"
   };
   if (cachedAppCheckToken) {
     headers["X-Firebase-AppCheck"] = cachedAppCheckToken;
@@ -42,13 +59,17 @@ function extractUidFromToken(idToken, fallbackId) {
 }
 
 app.get("/", (req, res) => {
+  const hasToken = Boolean(cachedAppCheckToken);
+  const expired = hasToken ? isJwtExpired(cachedAppCheckToken) : true;
   res.json({
     status: "ok",
-    has_appcheck_token: Boolean(cachedAppCheckToken),
+    has_appcheck_token: hasToken && !expired,
     updated_at: lastTokenUpdatedAt,
-    message: cachedAppCheckToken
-      ? "Đã sẵn sàng đăng ảnh/video lên Locket!"
-      : "Chưa có AppCheck Token. Hãy bật Shadowrocket và mở app Locket trên iPhone!"
+    message: !hasToken
+      ? "Chưa có AppCheck Token. Hãy bật Shadowrocket và mở app Locket trên iPhone!"
+      : expired
+        ? "AppCheck Token đã hết hạn. Hãy bật Shadowrocket và mở lại app Locket trên iPhone!"
+        : "Đã sẵn sàng đăng ảnh/video lên Locket!"
   });
 });
 
@@ -64,21 +85,30 @@ app.post("/api/update-appcheck", (req, res) => {
   return res.status(400).json({ error: "Token không hợp lệ" });
 });
 
-async function uploadToFirebaseStorage(bucket, token, path, buffer, contentType) {
+async function uploadToFirebaseStorage(bucket, token, uid, path, buffer, contentType) {
   const headers = getLocketHeaders();
-  const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodeURIComponent(path)}`;
+  const encodedPath = encodeURIComponent(path);
+  const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?uploadType=resumable&name=${encodedPath}`;
   const initRes = await fetch(initUrl, {
     method: "POST",
     headers: {
       ...headers,
-      "Authorization": `Firebase ${token}`,
-      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+      "Content-Type": "application/json; charset=UTF-8",
       "X-Goog-Upload-Protocol": "resumable",
       "X-Goog-Upload-Command": "start",
-      "X-Goog-Upload-Header-Content-Length": buffer.length.toString(),
-      "X-Goog-Upload-Header-Content-Type": contentType
+      "X-Goog-Upload-Content-Length": buffer.length.toString(),
+      "X-Goog-Upload-Content-Type": contentType
     },
-    body: JSON.stringify({ name: path, contentType })
+    body: JSON.stringify({
+      name: path,
+      contentType: contentType.startsWith("image/") ? "image/*" : contentType,
+      bucket: "",
+      metadata: {
+        creator: uid,
+        visibility: "private"
+      }
+    })
   });
 
   if (!initRes.ok) {
@@ -95,7 +125,7 @@ async function uploadToFirebaseStorage(bucket, token, path, buffer, contentType)
       ...headers,
       "X-Goog-Upload-Command": "upload, finalize",
       "X-Goog-Upload-Offset": "0",
-      "Content-Type": contentType
+      "Content-Type": "application/octet-stream"
     },
     body: buffer
   });
@@ -105,7 +135,8 @@ async function uploadToFirebaseStorage(bucket, token, path, buffer, contentType)
     throw new Error("Tải tệp lên Storage thất bại");
   }
 
-  return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(path)}?alt=media&token=${putData.downloadTokens}`;
+  const dlToken = putData.downloadTokens.split(",")[0];
+  return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media&token=${dlToken}`;
 }
 
 app.post("/api/post-locket", upload.fields([
@@ -121,9 +152,9 @@ app.post("/api/post-locket", upload.fields([
       return res.status(400).json({ error: "Thiếu dữ liệu xác thực hoặc ảnh bìa!" });
     }
 
-    if (!cachedAppCheckToken) {
+    if (!cachedAppCheckToken || isJwtExpired(cachedAppCheckToken)) {
       return res.status(403).json({
-        error: "Server chưa có AppCheck Token! Hãy bật Shadowrocket và mở app Locket trên iPhone 1 lần."
+        error: "AppCheck Token chưa có hoặc đã hết hạn! Hãy bật Shadowrocket và mở app Locket trên iPhone 1 lần."
       });
     }
 
@@ -140,6 +171,7 @@ app.post("/api/post-locket", upload.fields([
       videoUrl = await uploadToFirebaseStorage(
         "locket-video",
         idToken,
+        verifiedUid,
         videoPath,
         videoFile.buffer,
         videoFile.mimetype || "video/mp4"
@@ -151,6 +183,7 @@ app.post("/api/post-locket", upload.fields([
     const thumbUrl = await uploadToFirebaseStorage(
       "locket-img",
       idToken,
+      verifiedUid,
       thumbPath,
       thumbFile.buffer,
       thumbFile.mimetype || "image/jpeg"
